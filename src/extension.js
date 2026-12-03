@@ -157,9 +157,9 @@ async function activate(context) {
                 return;
             }
 
-            const recognizedAliases = loadMappingAliases();
+            const recognizedAliases = await loadMappingAliases(outputChannel);
             if (recognizedAliases.length === 0) {
-                vscode.window.showErrorMessage('No Mapping Table(s).');
+                vscode.window.showErrorMessage('No Mapping Table(s) registered. Generate one in LAMB Toolsuite or import via: lamb registry --import <file.json> --alias <alias>');
                 return;
             }
 
