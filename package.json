@@ -25,6 +25,11 @@
       "lamb-explorer": [
         {
           "type": "webview",
+          "id": "lamb-toolsuite.reviewView",
+          "name": "Migration Review"
+        },
+        {
+          "type": "webview",
           "id": "lamb-toolsuite.mapView",
           "name": "Generate Mapping Table"
         }
@@ -34,6 +39,26 @@
       {
         "command": "lamb-toolsuite.migrate",
         "title": "Migrate with LAMB..."
+      },
+      {
+        "command": "lamb-toolsuite.remigrate",
+        "title": "Re-migrate with LAMB...",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "lamb-toolsuite.undoIteration",
+        "title": "Previous Migration Iteration",
+        "icon": "$(discard)"
+      },
+      {
+        "command": "lamb-toolsuite.toggleDiffBaseline",
+        "title": "Toggle Diff Baseline",
+        "icon": "$(diff)"
+      },
+      {
+        "command": "lamb-toolsuite.openMappingEditor",
+        "title": "Open Mapping Table Editor",
+        "icon": "$(table)"
       },
       {
         "command": "lamb-toolsuite.addHighlight",
@@ -57,19 +82,39 @@
     "menus": {
       "editor/title": [
         {
-          "when": "editorTextFocus && !inTerminal && editorLangId != ''",
+          "when": "editorTextFocus && !inTerminal && editorLangId != '' && !lambMigrationActive",
           "command": "lamb-toolsuite.migrate",
           "group": "navigation"
         },
         {
+          "command": "lamb-toolsuite.remigrate",
+          "when": "lambMigrationActive",
+          "group": "navigation@0"
+        },
+        {
+          "command": "lamb-toolsuite.undoIteration",
+          "when": "lambMigrationActive && lambCanUndoIteration",
+          "group": "navigation@1"
+        },
+        {
+          "command": "lamb-toolsuite.toggleDiffBaseline",
+          "when": "lambMigrationActive && lambHasMultipleIterations",
+          "group": "navigation@2"
+        },
+        {
+          "command": "lamb-toolsuite.openMappingEditor",
+          "when": "lambMigrationActive",
+          "group": "navigation@3"
+        },
+        {
           "command": "lamb-toolsuite.acceptMigration",
           "when": "lambMigrationActive",
-          "group": "navigation@1"
+          "group": "navigation@4"
         },
         {
           "command": "lamb-toolsuite.discardMigration",
           "when": "lambMigrationActive",
-          "group": "navigation@2"
+          "group": "navigation@5"
         }
       ],
       "editor/context": [
@@ -79,8 +124,13 @@
           "group": "lamb-group@1"
         },
         {
-          "when": "editorTextFocus && !inTerminal && editorLangId != ''",
+          "when": "editorTextFocus && !inTerminal && editorLangId != '' && !lambMigrationActive",
           "command": "lamb-toolsuite.migrate",
+          "group": "lamb-group@2"
+        },
+        {
+          "when": "lambMigrationActive && editorTextFocus && !inTerminal",
+          "command": "lamb-toolsuite.remigrate",
           "group": "lamb-group@2"
         },
         {

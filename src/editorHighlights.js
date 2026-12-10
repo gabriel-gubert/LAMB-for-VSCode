@@ -17,21 +17,45 @@ const dontTouchDecoration = vscode.window.createTextEditorDecorationType({
     borderBottom: '2px solid #00cccc'
 });
 
+const SEVERITY_LABELS = {
+    critical: 'CRITICAL',
+    warning: 'WARNING',
+    info: 'INFO',
+    dontTouch: 'DONT_TOUCH',
+    dont_touch: 'DONT_TOUCH'
+};
+
+function buildHighlightHover(item) {
+    const label = SEVERITY_LABELS[item.severity] || 'INFO';
+    const note = (item.comment || '').trim();
+    const md = new vscode.MarkdownString();
+    md.appendMarkdown(`**LAMB Highlight (${label})**`);
+    if (note) {
+        md.appendMarkdown(`\n\n> ${note}`);
+    }
+    return md;
+}
+
 function updateEditorVisualHighlights(editor, workspaceState) {
     if (!editor || !workspaceState) return;
     const uriStr = editor.document.uri.toString();
     const records = workspaceState.get(`lamb.highlights.${uriStr}`) || [];
-    const redRanges = []; const yellowRanges = []; const greenRanges = []; const iceBlueRanges = [];
+    const redRanges = [];
+    const yellowRanges = [];
+    const greenRanges = [];
+    const iceBlueRanges = [];
 
     records.forEach(item => {
         const range = new vscode.Range(
             new vscode.Position(item.startLine, item.startChar),
             new vscode.Position(item.endLine, item.endChar)
         );
-        if (item.severity === 'critical') redRanges.push(range);
-        else if (item.severity === 'warning') yellowRanges.push(range);
-        else if (item.severity === 'info') greenRanges.push(range);
-        else if (item.severity === 'dontTouch' || item.severity === 'dont_touch') iceBlueRanges.push(range);
+        const opt = { range, hoverMessage: buildHighlightHover(item) };
+
+        if (item.severity === 'critical') redRanges.push(opt);
+        else if (item.severity === 'warning') yellowRanges.push(opt);
+        else if (item.severity === 'info') greenRanges.push(opt);
+        else if (item.severity === 'dontTouch' || item.severity === 'dont_touch') iceBlueRanges.push(opt);
     });
 
     editor.setDecorations(highSeverityDecoration, redRanges);

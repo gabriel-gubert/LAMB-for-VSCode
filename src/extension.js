@@ -5,77 +5,346 @@ const os = require('os');
 const crypto = require('crypto');
 
 const MapPanelProvider = require('./mapPanelProvider');
+const MigrationReviewProvider = require('./migrationReviewProvider');
+const MappingEditorPanel = require('./mappingEditorPanel');
 const HighlightCodeLensProvider = require('./highlightCodeLensProvider');
+const MigrationSessionManager = require('./migrationSessionManager');
 const { syncSettingsToToml } = require('./configSync');
 const { ensureLambPythonEnv, runLambCli } = require('./cliRunner');
 const { updateEditorVisualHighlights } = require('./editorHighlights');
 const { loadMappingAliases } = require('./registryUtils');
-const { applyDiffConfidenceGutter } = require('./diffGutterHighlights');
+const { applyDiffConfidenceGutter, clearDiffConfidenceGutter } = require('./diffGutterHighlights');
 const { loadSupportedLanguages, detectEditorLanguage, buildLanguageQuickPickItems } = require('./languageUtils');
+const {
+    adjustHighlightsForChanges,
+    filterAndReindexHighlightsForSelection,
+    formatHighlightRange,
+    normalizeHighlightSeverity,
+    buildMigrateCliArgs
+} = require('./hitlHelpers');
 
-// --- VSCode Output Channel ---
 const outputChannel = vscode.window.createOutputChannel('LAMB Output', 'log');
+const sessionManager = new MigrationSessionManager();
+let activeCts = null;
+let isRefreshingDiff = false;
 
-// Global holder for active migration preview state
-let activeMigrationSession = null;
-
-// Helper to clean up active migration diff state
-async function cleanupMigrationSession() {
-    await vscode.commands.executeCommand('setContext', 'lambMigrationActive', false);
-    if (activeMigrationSession && activeMigrationSession.tempFilePath && fs.existsSync(activeMigrationSession.tempFilePath)) {
-        try {
-            fs.unlinkSync(activeMigrationSession.tempFilePath);
-        } catch (e) {
-            console.error("Failed to delete temp file:", e);
-        }
-    }
-    activeMigrationSession = null;
+function getHighlightSeverityQuickPick() {
+    return vscode.window.showQuickPick([
+        { label: '🔴 Red (Critical Severity / Highest Priority)', severity: 'critical' },
+        { label: '🟡 Yellow (Warning Severity / Medium Priority)', severity: 'warning' },
+        { label: '🟢 Green (Info Focus / Above-Normal Priority)', severity: 'info' },
+        { label: '🧊 Blue (Don\'t Touch)', severity: 'dontTouch' }
+    ], { placeHolder: 'Save Persistent Severity Highlight onto Current Selection' });
 }
 
-// --- Extension Activation ---
+function parseReportFile(reportPath, selectionStartLine = 0) {
+    let ruleScores = [];
+    let confidence = {};
+    let auditTrail = {};
+
+    if (fs.existsSync(reportPath)) {
+        try {
+            const parsed = JSON.parse(fs.readFileSync(reportPath, 'utf8'));
+            confidence = parsed.confidence || {};
+            auditTrail = parsed.audit_trail || {};
+            ruleScores = confidence.rule_scores || parsed.rule_scores || [];
+
+            if (selectionStartLine > 0) {
+                ruleScores = ruleScores.map(score => {
+                    if (score.range) {
+                        return {
+                            ...score,
+                            range: {
+                                ...score.range,
+                                start_line: score.range.start_line + selectionStartLine,
+                                end_line: score.range.end_line + selectionStartLine
+                            }
+                        };
+                    }
+                    return score;
+                });
+            }
+        } catch (err) {
+            console.error('Failed to parse sidecar confidence report:', err);
+        }
+    }
+
+    return { ruleScores, confidence, auditTrail };
+}
+
 async function activate(context) {
     context.subscriptions.push(outputChannel);
+    context.subscriptions.push(sessionManager);
     const workspaceState = context.workspaceState;
 
     try {
         await ensureLambPythonEnv(context.extensionPath);
     } catch (err) {
-        console.error("LAMB Python Setup Failed:", err);
+        console.error('LAMB Python Setup Failed:', err);
     }
 
     syncSettingsToToml();
-    
-    const provider = new MapPanelProvider(context.extensionUri, outputChannel, context);
-    context.subscriptions.push(
-        vscode.window.registerWebviewViewProvider('lamb-toolsuite.mapView', provider)
-    );
 
-    // --- Register CodeLens Provider for Inline Delete Buttons ---
     const codeLensProvider = new HighlightCodeLensProvider(workspaceState);
     context.subscriptions.push(
         vscode.languages.registerCodeLensProvider({ scheme: 'file' }, codeLensProvider)
     );
+
+    const refreshAllDecorations = () => {
+        const currIter = sessionManager.currentIteration;
+        const previewFsPath = sessionManager.previewFileUri ? sessionManager.previewFileUri.fsPath : null;
+        const sessionCtx = {
+            alias: sessionManager.alias,
+            editedTableIdxs: sessionManager.sessionEditedTableIdxs,
+            deletedTableIdxs: sessionManager.deletedTableIdxs
+        };
+
+        for (const editor of vscode.window.visibleTextEditors) {
+            updateEditorVisualHighlights(editor, workspaceState);
+            if (previewFsPath && editor.document.uri.fsPath === previewFsPath) {
+                if (currIter) {
+                    applyDiffConfidenceGutter(editor, currIter.ruleScores || [], sessionCtx);
+                } else {
+                    clearDiffConfidenceGutter(editor);
+                }
+            }
+        }
+        codeLensProvider.refresh();
+    };
+
+    const applyGutterWithRetry = () => {
+        refreshAllDecorations();
+        let retries = 0;
+        const interval = setInterval(() => {
+            retries++;
+            const previewFsPath = sessionManager.previewFileUri ? sessionManager.previewFileUri.fsPath : null;
+            const targetEditor = previewFsPath
+                ? vscode.window.visibleTextEditors.find(e => e.document.uri.fsPath === previewFsPath)
+                : null;
+            if (targetEditor || retries > 10) {
+                refreshAllDecorations();
+                clearInterval(interval);
+            }
+        }, 200);
+    };
+
+    const cancelActiveRun = () => {
+        if (activeCts) {
+            activeCts.cancel();
+        }
+    };
+
+    const runRemigrate = async (options = {}) => {
+        if (!sessionManager.isActive) {
+            vscode.window.showWarningMessage('No active LAMB migration session to re-migrate.');
+            return;
+        }
+        if (sessionManager.isRunning) {
+            vscode.window.showWarningMessage('A LAMB migration run is already in progress.');
+            return;
+        }
+
+        let developerComments = options.comments;
+        if (developerComments === undefined) {
+            developerComments = await vscode.window.showInputBox({
+                prompt: 'Additional Comments / Instructions for Next Iteration',
+                value: sessionManager.draftComments || ''
+            });
+            if (developerComments === undefined) return;
+        }
+
+        const config = vscode.workspace.getConfiguration('lamb');
+        const defaultThreshold = config.get('tasks.migration.summarizationThreshold', 2048);
+        const currentVerbose = config.get('general.verbose', false);
+        const currentLogprobs = config.get('tasks.migration.logprobs', false);
+
+        const {
+            inputCode,
+            effectiveScope,
+            selectionStartLine,
+            liveFullCode,
+            scopeDowngraded
+        } = sessionManager.getCurrentInputForRemigrate();
+
+        if (scopeDowngraded) {
+            vscode.window.showInformationMessage(
+                'Manual edits modified text outside the original selection bounds; re-migrating the full preview file.'
+            );
+        }
+
+        const previewUriStr = sessionManager.previewFileUri.toString();
+        let targetRecords = workspaceState.get(`lamb.highlights.${previewUriStr}`) || [];
+
+        if (effectiveScope === 'selection' && sessionManager.selectionContext) {
+            const prefixLines = sessionManager.selectionContext.prefix.split('\n');
+            const selStartLine = prefixLines.length - 1;
+            const selStartChar = prefixLines[prefixLines.length - 1].length;
+            const inputLines = inputCode.split('\n');
+            const selEndLine = selStartLine + inputLines.length - 1;
+            const selEndChar = inputLines.length === 1
+                ? selStartChar + inputLines[0].length
+                : inputLines[inputLines.length - 1].length;
+
+            targetRecords = filterAndReindexHighlightsForSelection(
+                targetRecords,
+                selStartLine,
+                selStartChar,
+                selEndLine,
+                selEndChar
+            );
+        }
+
+        const sidecar = sessionManager.prepareRemigrateSidecarFiles(targetRecords);
+        const reportRandomId = crypto.randomBytes(4).toString('hex');
+        const tempReportPath = path.join(os.tmpdir(), `lamb_report_${reportRandomId}.json`);
+
+        const nextIterNum = (sessionManager.currentIteration ? sessionManager.currentIteration.iteration : 1) + 1;
+
+        const cliArgs = buildMigrateCliArgs({
+            alias: sessionManager.alias,
+            summarizationThreshold: defaultThreshold,
+            reportPath: tempReportPath,
+            language: sessionManager.language,
+            verbose: currentVerbose,
+            logprobs: currentLogprobs,
+            highlightsFilePath: sidecar.highlightsFilePath,
+            userComments: developerComments,
+            originalFilePath: sidecar.originalFilePath,
+            previousReportPath: sidecar.previousReportPath,
+            iteration: nextIterNum,
+            updatedTableIdxs: sidecar.updatedTableIdxs,
+            feedbackHistoryPath: sidecar.feedbackHistoryPath
+        });
+
+        outputChannel.show(true);
+        sessionManager.setRunning(true);
+
+        await vscode.window.withProgress({
+            location: vscode.ProgressLocation.Notification,
+            title: `Running LAMB Iteration ${nextIterNum}...`,
+            cancellable: true
+        }, async (_progress, token) => {
+            const cts = new vscode.CancellationTokenSource();
+            activeCts = cts;
+            const sub = token.onCancellationRequested(() => cts.cancel());
+
+            try {
+                const { stdout, cancelled } = await runLambCli(cliArgs, outputChannel, {
+                    stdinData: inputCode,
+                    token: cts.token
+                });
+
+                if (cts.token.isCancellationRequested || cancelled || !stdout) {
+                    if (fs.existsSync(tempReportPath)) fs.unlinkSync(tempReportPath);
+                    if (cancelled || cts.token.isCancellationRequested) {
+                        vscode.window.showWarningMessage('LAMB Re-migration Cancelled.');
+                    }
+                    return;
+                }
+
+                const { ruleScores, confidence, auditTrail } = parseReportFile(tempReportPath, selectionStartLine);
+                const fullCode = sessionManager.reconstructFullCode(stdout, effectiveScope, liveFullCode);
+
+                await sessionManager.recordIteration({
+                    fullCode,
+                    snippetCode: stdout,
+                    ruleScores,
+                    confidence,
+                    auditTrail,
+                    reportPath: fs.existsSync(tempReportPath) ? tempReportPath : null,
+                    comments: developerComments,
+                    highlights: targetRecords,
+                    updatedTableIdxs: sidecar.updatedTableIdxs
+                });
+
+                isRefreshingDiff = true;
+                try {
+                    await sessionManager.openOrRefreshDiff();
+                } finally {
+                    isRefreshingDiff = false;
+                }
+                applyGutterWithRetry();
+            } catch (err) {
+                if (fs.existsSync(tempReportPath)) {
+                    try { fs.unlinkSync(tempReportPath); } catch (_) {}
+                }
+                vscode.window.showErrorMessage(`LAMB Engine Error: ${err.message}`);
+            } finally {
+                sub.dispose();
+                cts.dispose();
+                if (activeCts === cts) activeCts = null;
+                sidecar.cleanup();
+                sessionManager.setRunning(false);
+            }
+        });
+    };
+
+    const mapProvider = new MapPanelProvider(context.extensionUri, outputChannel, context);
+    const reviewProvider = new MigrationReviewProvider(context.extensionUri, context, sessionManager, {
+        cancelActiveRun,
+        refreshDecorations: refreshAllDecorations
+    });
+    const mappingEditorPanel = new MappingEditorPanel(
+        context.extensionUri,
+        outputChannel,
+        sessionManager,
+        async () => runRemigrate({ comments: sessionManager.draftComments })
+    );
+
+    context.subscriptions.push(
+        vscode.window.registerWebviewViewProvider('lamb-toolsuite.mapView', mapProvider),
+        vscode.window.registerWebviewViewProvider('lamb-toolsuite.reviewView', reviewProvider)
+    );
+
+    sessionManager.onDidChangeSession(() => refreshAllDecorations());
 
     if (vscode.window.activeTextEditor) {
         updateEditorVisualHighlights(vscode.window.activeTextEditor, workspaceState);
     }
 
     context.subscriptions.push(
-        vscode.workspace.onDidChangeConfiguration(e => { if (e.affectsConfiguration('lamb')) syncSettingsToToml(); }),
-        vscode.window.onDidChangeActiveTextEditor(editor => { if (editor) updateEditorVisualHighlights(editor, workspaceState); }),
-        vscode.workspace.onDidChangeTextDocument(event => {
+        vscode.workspace.onDidChangeConfiguration(e => {
+            if (e.affectsConfiguration('lamb')) syncSettingsToToml();
+        }),
+        vscode.window.onDidChangeActiveTextEditor(editor => {
+            if (editor) refreshAllDecorations();
+        }),
+        vscode.window.onDidChangeVisibleTextEditors(() => {
+            refreshAllDecorations();
+        }),
+        vscode.workspace.onDidChangeTextDocument(async event => {
+            if (sessionManager.isProgrammaticUpdate) return;
+            const doc = event.document;
+            if (doc.uri.scheme !== 'file') return;
+
+            const uriStr = doc.uri.toString();
+            const key = `lamb.highlights.${uriStr}`;
+            const records = workspaceState.get(key);
+            if (!records || records.length === 0) return;
+
+            const updated = adjustHighlightsForChanges(records, event.contentChanges);
+            await workspaceState.update(key, updated.length > 0 ? updated : undefined);
+
             const activeEditor = vscode.window.activeTextEditor;
-            if (activeEditor && event.document === activeEditor.document) {
-                workspaceState.update(`lamb.highlights.${event.document.uri.toString()}`, undefined);
+            if (activeEditor && activeEditor.document.uri.toString() === uriStr) {
                 updateEditorVisualHighlights(activeEditor, workspaceState);
-                codeLensProvider.refresh();
+            }
+            codeLensProvider.refresh();
+            reviewProvider.refresh();
+        }),
+        vscode.window.tabGroups.onDidChangeTabs(async () => {
+            if (!sessionManager.isActive || sessionManager.isRunning || isRefreshingDiff) return;
+            if (!sessionManager.isPreviewTabStillOpen()) {
+                if (sessionManager.previewFileUri) {
+                    await workspaceState.update(`lamb.highlights.${sessionManager.previewFileUri.toString()}`, undefined);
+                }
+                await sessionManager.cleanup();
             }
         })
     );
 
     // --- Commands ---
     context.subscriptions.push(
-        // Command triggered directly by clicking the inline CodeLens action
         vscode.commands.registerCommand('lamb-toolsuite.deleteHighlightByIndex', async (uri, targetIndex) => {
             const uriStr = uri.toString();
             const records = workspaceState.get(`lamb.highlights.${uriStr}`) || [];
@@ -83,71 +352,171 @@ async function activate(context) {
             if (targetIndex >= 0 && targetIndex < records.length) {
                 records.splice(targetIndex, 1);
                 await workspaceState.update(`lamb.highlights.${uriStr}`, records.length > 0 ? records : undefined);
-
-                const activeEditor = vscode.window.activeTextEditor;
-                if (activeEditor && activeEditor.document.uri.toString() === uriStr) {
-                    updateEditorVisualHighlights(activeEditor, workspaceState);
-                }
-                codeLensProvider.refresh();
+                refreshAllDecorations();
+                reviewProvider.refresh();
             }
+        }),
+
+        vscode.commands.registerCommand('lamb-toolsuite.editHighlightComment', async (uri, targetIndex) => {
+            const uriStr = uri.toString();
+            const records = workspaceState.get(`lamb.highlights.${uriStr}`) || [];
+            if (targetIndex < 0 || targetIndex >= records.length) return;
+
+            const currentNote = records[targetIndex].comment || '';
+            const newNote = await vscode.window.showInputBox({
+                prompt: 'Developer Note for this LAMB Highlight (leave empty to clear)',
+                value: currentNote
+            });
+            if (newNote === undefined) return;
+
+            records[targetIndex] = { ...records[targetIndex], comment: newNote.trim() };
+            await workspaceState.update(`lamb.highlights.${uriStr}`, records);
+            refreshAllDecorations();
+            reviewProvider.refresh();
         }),
 
         vscode.commands.registerCommand('lamb-toolsuite.addHighlight', async () => {
             const editor = vscode.window.activeTextEditor;
             if (!editor || editor.selection.isEmpty) return;
-            const severityChoice = await vscode.window.showQuickPick([
-                { label: '🔴 Red (Critical Severity / Highest Priority)', severity: 'critical' },
-                { label: '🟡 Yellow (Warning Severity / Medium Priority)', severity: 'warning' },
-                { label: '🟢 Green (Info Focus  / Above-Normal Priority)', severity: 'info' },
-                { label: '🧊 Blue (Don\'t Touch)', severity: 'dontTouch' }
-            ], { placeHolder: 'Save Persistent Severity Highlight onto Current Selection' });
+
+            const severityChoice = await getHighlightSeverityQuickPick();
             if (!severityChoice) return;
+
+            const commentInput = await vscode.window.showInputBox({
+                prompt: 'Optional Developer Note for this Highlight (press Enter to skip)'
+            });
+            if (commentInput === undefined) return;
 
             const uriStr = editor.document.uri.toString();
             const records = workspaceState.get(`lamb.highlights.${uriStr}`) || [];
             records.push({
-                startLine: editor.selection.start.line, startChar: editor.selection.start.character,
-                endLine: editor.selection.end.line, endChar: editor.selection.end.character,
-                severity: severityChoice.severity, code: editor.document.getText(editor.selection)
+                startLine: editor.selection.start.line,
+                startChar: editor.selection.start.character,
+                endLine: editor.selection.end.line,
+                endChar: editor.selection.end.character,
+                severity: severityChoice.severity,
+                code: editor.document.getText(editor.selection),
+                comment: commentInput.trim()
             });
             await workspaceState.update(`lamb.highlights.${uriStr}`, records);
-            updateEditorVisualHighlights(editor, workspaceState);
-            codeLensProvider.refresh();
+            refreshAllDecorations();
+            reviewProvider.refresh();
         }),
 
         vscode.commands.registerCommand('lamb-toolsuite.clearHighlights', async () => {
             const editor = vscode.window.activeTextEditor;
             if (!editor) return;
             await workspaceState.update(`lamb.highlights.${editor.document.uri.toString()}`, undefined);
-            updateEditorVisualHighlights(editor, workspaceState);
-            codeLensProvider.refresh();
+            refreshAllDecorations();
+            reviewProvider.refresh();
         }),
 
-        // --- Checkmark Button Handler: Accept Changes ---
-        vscode.commands.registerCommand('lamb-toolsuite.acceptMigration', async () => {
-            if (!activeMigrationSession) return;
-            const { originalFileUri, finalMigratedCode, editor } = activeMigrationSession;
+        vscode.commands.registerCommand('lamb-toolsuite.highlightRuleSnippet', async (arg) => {
+            if (!sessionManager.isActive || !arg || !arg.range) return;
+            const previewUri = sessionManager.previewFileUri;
+            const previewEditor = vscode.window.visibleTextEditors.find(e => e.document.uri.fsPath === previewUri.fsPath)
+                || await vscode.window.showTextDocument(previewUri, { viewColumn: vscode.ViewColumn.Beside, preserveFocus: false });
 
+            const sLine = Math.max(0, (arg.range.start_line || 1) - 1);
+            const sChar = Math.max(0, (arg.range.start_column || 1) - 1);
+            const eLine = Math.max(sLine, (arg.range.end_line || sLine + 1) - 1);
+            const eChar = Math.max(0, arg.range.end_column !== undefined ? arg.range.end_column - 1 : previewEditor.document.lineAt(eLine).text.length);
+
+            const selRange = new vscode.Range(new vscode.Position(sLine, sChar), new vscode.Position(eLine, eChar));
+            previewEditor.selection = new vscode.Selection(selRange.start, selRange.end);
+            previewEditor.revealRange(selRange, vscode.TextEditorRevealType.InCenter);
+
+            const severityChoice = await getHighlightSeverityQuickPick();
+            if (!severityChoice) return;
+
+            const commentInput = await vscode.window.showInputBox({
+                prompt: `Developer Note for Rule #${arg.ruleId || ''} Snippet`
+            });
+            if (commentInput === undefined) return;
+
+            const uriStr = previewUri.toString();
+            const records = workspaceState.get(`lamb.highlights.${uriStr}`) || [];
+            records.push({
+                startLine: selRange.start.line,
+                startChar: selRange.start.character,
+                endLine: selRange.end.line,
+                endChar: selRange.end.character,
+                severity: severityChoice.severity,
+                code: previewEditor.document.getText(selRange),
+                comment: commentInput.trim()
+            });
+            await workspaceState.update(`lamb.highlights.${uriStr}`, records);
+            refreshAllDecorations();
+            reviewProvider.refresh();
+        }),
+
+        vscode.commands.registerCommand('lamb-toolsuite.openMappingEditor', async (opts = {}) => {
+            await mappingEditorPanel.open(opts);
+        }),
+
+        vscode.commands.registerCommand('lamb-toolsuite.openMappingRowEditor', async (arg = {}) => {
+            await mappingEditorPanel.open({
+                alias: arg.alias || sessionManager.alias,
+                tableIdx: Number(arg.tableIdx)
+            });
+        }),
+
+        vscode.commands.registerCommand('lamb-toolsuite.remigrate', async (arg) => {
+            await runRemigrate(arg || {});
+        }),
+
+        vscode.commands.registerCommand('lamb-toolsuite.undoIteration', async () => {
+            if (!sessionManager.isActive || !sessionManager.canUndoIteration) return;
+            isRefreshingDiff = true;
             try {
-                fs.writeFileSync(originalFileUri.fsPath, finalMigratedCode, 'utf8');
-                await workspaceState.update(`lamb.highlights.${originalFileUri.toString()}`, undefined);
-                if (editor) updateEditorVisualHighlights(editor, workspaceState);
-                codeLensProvider.refresh();
+                const entry = await sessionManager.undoIteration();
+                if (entry) {
+                    vscode.window.showInformationMessage(`Reverted preview to Iteration ${entry.iteration}.`);
+                }
+            } finally {
+                isRefreshingDiff = false;
+            }
+            applyGutterWithRetry();
+        }),
+
+        vscode.commands.registerCommand('lamb-toolsuite.toggleDiffBaseline', async () => {
+            if (!sessionManager.isActive) return;
+            isRefreshingDiff = true;
+            try {
+                const base = await sessionManager.toggleDiffBaseline();
+                vscode.window.showInformationMessage(
+                    base === 'previous'
+                        ? 'Diff left pane switched to Previous Iteration.'
+                        : 'Diff left pane switched to Original Source File.'
+                );
+            } finally {
+                isRefreshingDiff = false;
+            }
+            applyGutterWithRetry();
+        }),
+
+        vscode.commands.registerCommand('lamb-toolsuite.acceptMigration', async () => {
+            if (!sessionManager.isActive) return;
+            try {
+                await sessionManager.accept(workspaceState);
+                refreshAllDecorations();
                 vscode.window.showInformationMessage('Accepted and applied LAMB migration changes.');
             } catch (err) {
                 vscode.window.showErrorMessage(`Failed to apply changes: ${err.message}`);
-            } finally {
-                await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
-                await cleanupMigrationSession();
             }
         }),
 
-        // --- X Button Handler: Discard Changes ---
         vscode.commands.registerCommand('lamb-toolsuite.discardMigration', async () => {
-            if (!activeMigrationSession) return;
-            vscode.window.showInformationMessage('Discarded LAMB migration changes.');
-            await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
-            await cleanupMigrationSession();
+            if (!sessionManager.isActive) return;
+            const { hadMappingEdits, alias } = await sessionManager.discard(workspaceState);
+            refreshAllDecorations();
+            if (hadMappingEdits) {
+                vscode.window.showInformationMessage(
+                    `Discarded code changes (mapping table edits saved to '${alias}' remain in SQLite).`
+                );
+            } else {
+                vscode.window.showInformationMessage('Discarded LAMB migration changes.');
+            }
         }),
 
         vscode.commands.registerCommand('lamb-toolsuite.migrate', async () => {
@@ -157,9 +526,26 @@ async function activate(context) {
                 return;
             }
 
+            if (sessionManager.isActive && sessionManager.previewFileUri && editor.document.uri.fsPath === sessionManager.previewFileUri.fsPath) {
+                await runRemigrate({});
+                return;
+            }
+
+            if (sessionManager.isActive) {
+                const replace = await vscode.window.showWarningMessage(
+                    'A LAMB migration review session is already active. Start a new session and discard the current preview?',
+                    { modal: true },
+                    'Start New Session'
+                );
+                if (replace !== 'Start New Session') return;
+                await sessionManager.discard(workspaceState);
+            }
+
             const recognizedAliases = await loadMappingAliases(outputChannel);
             if (recognizedAliases.length === 0) {
-                vscode.window.showErrorMessage('No Mapping Table(s) registered. Generate one in LAMB Toolsuite or import via: lamb registry --import <file.json> --alias <alias>');
+                vscode.window.showErrorMessage(
+                    'No Mapping Table(s) registered. Generate one in LAMB Toolsuite or import via: lamb registry --import <file.json> --alias <alias>'
+                );
                 return;
             }
 
@@ -185,7 +571,7 @@ async function activate(context) {
                     { label: '🌐 Migrate Full File (With Multi-Highlight Awareness)', value: 'full_file' }
                 ], { placeHolder: 'Migration Scope' });
                 if (!scopeChoice) return;
-                
+
                 migrationScope = scopeChoice.value;
                 if (migrationScope === 'selection') {
                     sourceCodeToMigrate = editor.document.getText(currentSelection);
@@ -203,194 +589,121 @@ async function activate(context) {
             });
             if (!selectedLanguageItem) return;
 
-            const developerComments = await vscode.window.showInputBox({ prompt: `Additional Comments/Instructions` });
+            const developerComments = await vscode.window.showInputBox({ prompt: 'Additional Comments/Instructions' });
             if (developerComments === undefined) return;
 
-            // Generate temporary report JSON path for isolated sidecar IPC
-            const reportRandomId = crypto.randomBytes(4).toString('hex');
-            const tempReportPath = path.join(os.tmpdir(), `lamb_report_${reportRandomId}.json`);
-
-            const cliArgs = [
-                'migrate',
-                '--alias', selectedAlias,
-                '--summarization-threshold', defaultThreshold.toString(),
-                '--report', tempReportPath
-            ];
-            if (selectedLanguageItem.language) cliArgs.push('--language', selectedLanguageItem.language);
-            if (currentVerbose) cliArgs.push('--verbose');
-            if (currentLogprobs) cliArgs.push('--logprobs');
-
-            // --- Extract, Filter, Truncate, and Re-index Highlights ---
             const savedRecords = workspaceState.get(`lamb.highlights.${editor.document.uri.toString()}`) || [];
             let targetRecords = savedRecords;
-
             if (currentSelection && !currentSelection.isEmpty && migrationScope === 'selection') {
-                const selStartLine = currentSelection.start.line;
-                const selStartChar = currentSelection.start.character;
-                const selEndLine = currentSelection.end.line;
-                const selEndChar = currentSelection.end.character;
-
-                targetRecords = savedRecords.filter(h => {
-                    const startsBeforeSelEnd = h.startLine < selEndLine || (h.startLine === selEndLine && h.startChar < selEndChar);
-                    const endsAfterSelStart = h.endLine > selStartLine || (h.endLine === selStartLine && h.endChar > selStartChar);
-                    return startsBeforeSelEnd && endsAfterSelStart;
-                }).map(h => {
-                    let clampedStartLine = h.startLine;
-                    let clampedStartChar = h.startChar;
-                    if (h.startLine < selStartLine || (h.startLine === selStartLine && h.startChar < selStartChar)) {
-                        clampedStartLine = selStartLine;
-                        clampedStartChar = selStartChar;
-                    }
-
-                    let clampedEndLine = h.endLine;
-                    let clampedEndChar = h.endChar;
-                    if (h.endLine > selEndLine || (h.endLine === selEndLine && h.endChar > selEndChar)) {
-                        clampedEndLine = selEndLine;
-                        clampedEndChar = selEndChar;
-                    }
-
-                    const relStartLine = clampedStartLine - selStartLine;
-                    const relEndLine = clampedEndLine - selStartLine;
-
-                    const relStartChar = (clampedStartLine === selStartLine) ? (clampedStartChar - selStartChar) : clampedStartChar;
-                    const relEndChar = (clampedEndLine === selStartLine) ? (clampedEndChar - selStartChar) : clampedEndChar;
-
-                    return {
-                        ...h,
-                        startLine: relStartLine,
-                        startChar: relStartChar,
-                        endLine: relEndLine,
-                        endChar: relEndChar
-                    };
-                });
+                targetRecords = filterAndReindexHighlightsForSelection(
+                    savedRecords,
+                    currentSelection.start.line,
+                    currentSelection.start.character,
+                    currentSelection.end.line,
+                    currentSelection.end.character
+                );
             }
 
-            // Format into 1-indexed L:C-L:C CLI range strings
-            const formatRange = (h) => `${h.startLine + 1}:${h.startChar + 1}-${h.endLine + 1}:${h.endChar + 1}`;
-
-            const criticalRanges = targetRecords.filter(r => r.severity === 'critical').map(formatRange);
-            const warningRanges = targetRecords.filter(r => r.severity === 'warning').map(formatRange);
-            const infoRanges = targetRecords.filter(r => r.severity === 'info').map(formatRange);
-            const dontTouchRanges = targetRecords.filter(r => r.severity === 'dontTouch' || r.severity === 'dont_touch').map(formatRange);
-
-            if (criticalRanges.length > 0) cliArgs.push('--critical', ...criticalRanges);
-            if (warningRanges.length > 0) cliArgs.push('--warning', ...warningRanges);
-            if (infoRanges.length > 0) cliArgs.push('--info', ...infoRanges);
-            if (dontTouchRanges.length > 0) cliArgs.push('--dont-touch', ...dontTouchRanges);
-
-            if (developerComments && developerComments.trim().length > 0) {
-                cliArgs.push('--user-comments', developerComments.trim());
+            const reportRandomId = crypto.randomBytes(4).toString('hex');
+            const tempReportPath = path.join(os.tmpdir(), `lamb_report_${reportRandomId}.json`);
+            let highlightsFilePath = null;
+            if (targetRecords.some(r => r.comment && r.comment.trim().length > 0)) {
+                highlightsFilePath = path.join(os.tmpdir(), `lamb_highlights_${reportRandomId}.json`);
+                const serialized = targetRecords.map(h => ({
+                    severity: normalizeHighlightSeverity(h.severity),
+                    range: formatHighlightRange(h),
+                    comment: (h.comment || '').trim()
+                }));
+                fs.writeFileSync(highlightsFilePath, JSON.stringify(serialized, null, 2), 'utf8');
             }
+
+            const cliArgs = buildMigrateCliArgs({
+                alias: selectedAlias,
+                summarizationThreshold: defaultThreshold,
+                reportPath: tempReportPath,
+                language: selectedLanguageItem.language,
+                verbose: currentVerbose,
+                logprobs: currentLogprobs,
+                highlights: targetRecords,
+                highlightsFilePath,
+                userComments: developerComments
+            });
 
             outputChannel.show(true);
 
+            const prefix = migrationScope === 'selection' ? fullSourceCode.substring(0, selectionStartOffset) : '';
+            const suffix = migrationScope === 'selection' ? fullSourceCode.substring(selectionEndOffset) : '';
+
+            sessionManager.initializeSession({
+                originalFileUri: editor.document.uri,
+                originalFullCode: fullSourceCode,
+                alias: selectedAlias,
+                language: selectedLanguageItem.language || '',
+                migrationScope,
+                selectionContext: { prefix, suffix, startLine: selectionStartLine }
+            });
+            sessionManager.setRunning(true);
+
             await vscode.window.withProgress({
                 location: vscode.ProgressLocation.Notification,
-                title: `Running LAMB Processing Suite...`,
+                title: 'Running LAMB Processing Suite...',
                 cancellable: true
-            }, async (progress, token) => {
+            }, async (_progress, token) => {
+                const cts = new vscode.CancellationTokenSource();
+                activeCts = cts;
+                const sub = token.onCancellationRequested(() => cts.cancel());
+
                 try {
-                    const { stdout, cancelled } = await runLambCli(cliArgs, outputChannel, { 
+                    const { stdout, cancelled } = await runLambCli(cliArgs, outputChannel, {
                         stdinData: sourceCodeToMigrate,
-                        token
+                        token: cts.token
                     });
 
-                    if (token.isCancellationRequested || cancelled || !stdout) {
+                    if (cts.token.isCancellationRequested || cancelled || !stdout) {
                         if (fs.existsSync(tempReportPath)) fs.unlinkSync(tempReportPath);
-                        if (cancelled || token.isCancellationRequested) {
+                        await sessionManager.cleanup();
+                        if (cancelled || cts.token.isCancellationRequested) {
                             vscode.window.showWarningMessage('LAMB Migration Task Cancelled.');
                         }
                         return;
                     }
 
-                    // Read confidence report from sidecar report file
-                    let ruleScores = [];
-                    if (fs.existsSync(tempReportPath)) {
-                        try {
-                            const reportData = fs.readFileSync(tempReportPath, 'utf8');
-                            const parsedReport = JSON.parse(reportData);
-                            ruleScores = parsedReport.confidence?.rule_scores || parsedReport.rule_scores || [];
-                            
-                            // Adjust lines if selection scope was used
-                            if (migrationScope === 'selection' && selectionStartLine > 0) {
-                                ruleScores = ruleScores.map(score => {
-                                    if (score.range) {
-                                        return {
-                                            ...score,
-                                            range: {
-                                                ...score.range,
-                                                start_line: score.range.start_line + selectionStartLine,
-                                                end_line: score.range.end_line + selectionStartLine
-                                            }
-                                        };
-                                    }
-                                    return score;
-                                });
-                            }
-                        } catch (e) {
-                            console.error("Failed to parse sidecar confidence report:", e);
-                        } finally {
-                            try { fs.unlinkSync(tempReportPath); } catch (e) {}
-                        }
+                    const { ruleScores, confidence, auditTrail } = parseReportFile(tempReportPath, selectionStartLine);
+                    const finalMigratedCode = migrationScope === 'selection' ? `${prefix}${stdout}${suffix}` : stdout;
+
+                    await sessionManager.recordIteration({
+                        fullCode: finalMigratedCode,
+                        snippetCode: stdout,
+                        ruleScores,
+                        confidence,
+                        auditTrail,
+                        reportPath: fs.existsSync(tempReportPath) ? tempReportPath : null,
+                        comments: developerComments,
+                        highlights: targetRecords,
+                        updatedTableIdxs: []
+                    });
+
+                    isRefreshingDiff = true;
+                    try {
+                        await sessionManager.openOrRefreshDiff();
+                    } finally {
+                        isRefreshingDiff = false;
                     }
-
-                    // --- Reconstruct Full File Content if Scope is Selection ---
-                    let finalMigratedCode = stdout;
-                    if (migrationScope === 'selection') {
-                        const beforeSnippet = fullSourceCode.substring(0, selectionStartOffset);
-                        const afterSnippet = fullSourceCode.substring(selectionEndOffset);
-                        finalMigratedCode = beforeSnippet + stdout + afterSnippet;
-                    }
-
-                    const originalFileUri = editor.document.uri;
-                    const originalExt = path.extname(originalFileUri.fsPath);
-                    const fileRandomId = crypto.randomBytes(4).toString('hex');
-                    const tempFilePath = path.join(os.tmpdir(), `lamb_migration_${fileRandomId}${originalExt}`);
-                    fs.writeFileSync(tempFilePath, finalMigratedCode, 'utf8');
-                    const tempFileUri = vscode.Uri.file(tempFilePath);
-
-                    // Store state for accept/discard title buttons
-                    activeMigrationSession = {
-                        originalFileUri,
-                        tempFilePath,
-                        finalMigratedCode,
-                        editor
-                    };
-
-                    // Enable context key so the check and X buttons appear in editor title menu
-                    await vscode.commands.executeCommand('setContext', 'lambMigrationActive', true);
-
-                    // Open diff view
-                    await vscode.commands.executeCommand('vscode.diff', originalFileUri, tempFileUri, `${path.basename(originalFileUri.fsPath)} ↔ Migrated Preview (LAMB)`);
-
-                    // Apply confidence highlights to the right pane (modified preview)
-                    const applyHighlightsToActiveDiff = () => {
-                        const visibleEditors = vscode.window.visibleTextEditors;
-                        const targetEditor = visibleEditors.find(e => e.document.uri.fsPath === tempFileUri.fsPath);
-
-                        if (targetEditor) {
-                            applyDiffConfidenceGutter(targetEditor, ruleScores);
-                            return true;
-                        }
-                        return false;
-                    };
-
-                    if (!applyHighlightsToActiveDiff()) {
-                        let retries = 0;
-                        const interval = setInterval(() => {
-                            retries++;
-                            if (applyHighlightsToActiveDiff() || retries > 10) {
-                                clearInterval(interval);
-                            }
-                        }, 200);
-                    }
-
+                    applyGutterWithRetry();
                 } catch (err) {
                     if (fs.existsSync(tempReportPath)) {
-                        try { fs.unlinkSync(tempReportPath); } catch (e) {}
+                        try { fs.unlinkSync(tempReportPath); } catch (_) {}
                     }
-                    await cleanupMigrationSession();
+                    await sessionManager.cleanup();
                     vscode.window.showErrorMessage(`LAMB Engine Error: ${err.message}`);
+                } finally {
+                    sub.dispose();
+                    cts.dispose();
+                    if (activeCts === cts) activeCts = null;
+                    if (highlightsFilePath && fs.existsSync(highlightsFilePath)) {
+                        try { fs.unlinkSync(highlightsFilePath); } catch (_) {}
+                    }
+                    sessionManager.setRunning(false);
                 }
             });
         })
@@ -398,7 +711,7 @@ async function activate(context) {
 }
 
 function deactivate() {
-    cleanupMigrationSession();
+    sessionManager.dispose();
 }
 
 module.exports = { activate, deactivate };

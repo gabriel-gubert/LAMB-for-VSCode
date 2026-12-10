@@ -11,7 +11,7 @@ class HighlightCodeLensProvider {
         this._onDidChangeCodeLenses.fire();
     }
 
-    provideCodeLenses(document, token) {
+    provideCodeLenses(document, _token) {
         const uriStr = document.uri.toString();
         const records = this._workspaceState.get(`lamb.highlights.${uriStr}`) || [];
         const codeLenses = [];
@@ -22,15 +22,27 @@ class HighlightCodeLensProvider {
                 new vscode.Position(highlight.endLine, highlight.endChar)
             );
 
-            // Command that will be executed when clicking the CodeLens directly above the snippet
-            const command = {
-                title: `$(trash) Delete LAMB Highlight`,
-                tooltip: 'Delete the LAMB Highlight for this Source Code Snippet.',
-                command: 'lamb-toolsuite.deleteHighlightByIndex',
-                arguments: [document.uri, index]
-            };
+            const note = (highlight.comment || '').trim();
+            const shortNote = note.length > 32 ? `${note.slice(0, 29)}...` : note;
+            const noteLabel = shortNote ? `$(edit) Note: ${shortNote}` : `$(edit) Add Note`;
 
-            codeLenses.push(new vscode.CodeLens(range, command));
+            codeLenses.push(
+                new vscode.CodeLens(range, {
+                    title: noteLabel,
+                    tooltip: note || 'Attach or edit a developer comment for this LAMB highlight.',
+                    command: 'lamb-toolsuite.editHighlightComment',
+                    arguments: [document.uri, index]
+                })
+            );
+
+            codeLenses.push(
+                new vscode.CodeLens(range, {
+                    title: `$(trash) Delete Highlight`,
+                    tooltip: 'Delete the LAMB Highlight for this Source Code Snippet.',
+                    command: 'lamb-toolsuite.deleteHighlightByIndex',
+                    arguments: [document.uri, index]
+                })
+            );
         });
 
         return codeLenses;

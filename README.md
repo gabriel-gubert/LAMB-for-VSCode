@@ -9,7 +9,8 @@ The **LAMB Toolsuite for Visual Studio Code** brings the power of **LAMB** (**L*
 * **Interactive Mapping Table Generator:** Generate and manage version-to-version API mapping tables using a dedicated webview panel.
 * **Inline Code Migration:** Migrate entire files or specific code selections using stored mapping tables.
 * **Code Highlighting & Severity Annotation:** Annotate source code snippets with severity flags (`Critical`, `Warning`, `Info`, `Don't Touch`) to guide the LLM during code migrations.
-* **Interactive Side-by-Side Migration Review:** Review migrated code via VS Code's diff viewer with confidence scores, diagnostic metrics, and applied mapping rules highlighted directly in the gutter.
+* **Interactive Side-by-Side Migration Review & HITL Refinement:** Review migrated code via VS Code's diff viewer with confidence scores, clickable rule hover actions (`Edit Row #id`, `Highlight & Comment`), a **Migration Review** sidebar, multi-iteration re-migration, and manual preview edit preservation.
+* **SQLite Mapping Table Editor:** Inspect applied rules, run paginated FTS5/substring searches, edit/add/delete rows, undo revisions, and clone/import/export aliases directly inside VS Code.
 * **Automatic Python Virtual Environment Management:** Self-contained setup that packages and bootstraps the internal `lamb` Python engine into `~/.lamb/venv`.
 * **Settings Synchronization:** Seamlessly synchronizes VS Code extension settings to `~/.lamb/config.toml`.
 
@@ -110,7 +111,12 @@ Note: You can remove a highlight by clicking the **Delete LAMB Highlight** CodeL
 8. A side-by-side Diff Preview editor will open:
   * Green, yellow, and red gutter markers in the preview display rule confidence levels.
   * Hover over gutter indicators to view rule details, matched targets, logprob scores, and diagnostics.
-9. Click the **Accept Migration Changes** checkmark (`✓`) in the editor title bar to apply changes to the source file, or the **Discard Migration Changes** cross (`✗`) to cancel.
+9. During review you can iterate in a **Human-in-the-Loop (HITL)** cycle:
+   * Edit code directly in the right-hand preview pane, add severity highlights with optional developer notes, and enter multi-line comments in the **Migration Review** sidebar.
+   * Click **Edit Row #id** in a rule hover popover (or in the **Migration Review** sidebar) to open the **Mapping Table Editor** and fix inaccurate rules, add missing rows, or undo edits.
+   * Click **Re-migrate with LAMB...** (`↻`) to feed the current preview, highlights, comments, and updated mapping rows back into LAMB for another pass.
+   * Use **Previous Migration Iteration** and **Toggle Diff Baseline** (`Original ↔ Preview` vs `Prev ↔ Preview`) to compare iterations.
+10. Click the **Accept Migration Changes** checkmark (`✓`) in the editor title bar (or Review sidebar) to apply the live preview to the source file, or the **Discard Migration Changes** cross (`✗`) to cancel.
 
 ---
 
@@ -119,7 +125,11 @@ Note: You can remove a highlight by clicking the **Delete LAMB Highlight** CodeL
 | Command Title | Identifier | Description |
 | --- | --- | --- |
 | **Migrate with LAMB...** | `lamb-toolsuite.migrate` | Initiates the code migration workflow for the active editor. |
-| **Highlight with LAMB...** | `lamb-toolsuite.addHighlight` | Annotates the current selection with a severity highlight. |
+| **Re-migrate with LAMB...** | `lamb-toolsuite.remigrate` | Feeds the active preview code, highlights, comments, and edited mapping rows back into LAMB. |
+| **Previous Migration Iteration** | `lamb-toolsuite.undoIteration` | Reverts the preview pane to the previous migration iteration. |
+| **Toggle Diff Baseline** | `lamb-toolsuite.toggleDiffBaseline` | Switches the diff left pane between the original file and the previous iteration. |
+| **Open Mapping Table Editor** | `lamb-toolsuite.openMappingEditor` | Opens the searchable SQLite Mapping Table Editor panel. |
+| **Highlight with LAMB...** | `lamb-toolsuite.addHighlight` | Annotates the current selection with a severity highlight and optional note. |
 | **Clear LAMB Highlights...** | `lamb-toolsuite.clearHighlights` | Removes all severity highlights from the current editor. |
 | **Accept Migration Changes** | `lamb-toolsuite.acceptMigration` | Applies the generated diff migration changes to the file. |
 | **Discard Migration Changes** | `lamb-toolsuite.discardMigration` | Rejects the migration changes and closes the diff view. |

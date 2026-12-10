@@ -1,8 +1,9 @@
 const vscode = require('vscode');
+const { extractTableIdxList } = require('./hitlHelpers');
 
 const COLOR_HIGH = 'rgba(40, 167, 69, 0.85)';
-const COLOR_MED  = 'rgba(255, 193, 7, 0.85)';
-const COLOR_LOW  = 'rgba(220, 53, 69, 0.85)';
+const COLOR_MED = 'rgba(255, 193, 7, 0.85)';
+const COLOR_LOW = 'rgba(220, 53, 69, 0.85)';
 
 const decHigh = vscode.window.createTextEditorDecorationType({
     isWholeLine: true,
@@ -33,8 +34,25 @@ function createSvgDataUri(color) {
     return vscode.Uri.parse(`data:image/svg+xml;utf8,${encodeURIComponent(svg)}`);
 }
 
-function renderRuleBlock(ruleScore) {
+function buildCommandUri(commandId, argsObj) {
+    const encoded = encodeURIComponent(JSON.stringify([argsObj]));
+    return `command:${commandId}?${encoded}`;
+}
+
+function renderRuleBlock(ruleScore, sessionContext = {}) {
+    const { alias = '', editedTableIdxs = new Set(), deletedTableIdxs = new Set() } = sessionContext;
+    const rowIds = extractTableIdxList(ruleScore);
+
     let block = `## Rule #${ruleScore.rule_id}\n\n`;
+
+    const hasEdited = rowIds.some(id => editedTableIdxs && editedTableIdxs.has(id));
+    const hasDeleted = rowIds.some(id => deletedTableIdxs && deletedTableIdxs.has(id));
+    if (hasEdited) {
+        block += `> $(sync) **Mapping row updated** — click **Re-migrate** to re-apply.\n\n`;
+    }
+    if (hasDeleted) {
+        block += `> $(trash) **Referenced mapping row deleted** — re-migrate to refresh rules.\n\n`;
+    }
 
     if (ruleScore.description) {
         const formattedDesc = ruleScore.description
@@ -52,7 +70,28 @@ function renderRuleBlock(ruleScore) {
         `* **Status:** \`${ruleScore.status || 'N/A'}\`\n` +
         `* **Reason(s):** \`${ruleScore.reason || 'N/A'}\`\n` +
         `* **Operation(s):** \`${ruleScore.operations || 'N/A'}\`\n` +
-        `* **Source Mapping Table Indices/Row(s):** \`${ruleScore.table_idxs || 'N/A'}\`\n\n`;
+        `* **Source Mapping Table Row ID(s):** \`${ruleScore.table_idxs || 'N/A'}\`\n\n`;
+
+    // Clickable HITL actions
+    const actionLinks = [];
+    for (const id of rowIds) {
+        const editUri = buildCommandUri('lamb-toolsuite.openMappingRowEditor', {
+            alias,
+            tableIdx: id,
+            ruleId: ruleScore.rule_id
+        });
+        actionLinks.push(`[$(edit) Edit Row #${id}](${editUri})`);
+    }
+    if (ruleScore.range) {
+        const hlUri = buildCommandUri('lamb-toolsuite.highlightRuleSnippet', {
+            range: ruleScore.range,
+            ruleId: ruleScore.rule_id
+        });
+        actionLinks.push(`[$(comment-discussion) Highlight & Comment](${hlUri})`);
+    }
+    if (actionLinks.length > 0) {
+        block += `**Actions:** ${actionLinks.join('  |  ')}\n\n`;
+    }
 
     if (ruleScore.input_snippet || ruleScore.output_snippet) {
         block += `---\n### Source Code Snippet(s)\n\n`;
@@ -89,13 +128,25 @@ function renderRuleBlock(ruleScore) {
     return block;
 }
 
+function clearDiffConfidenceGutter(editor) {
+    if (!editor) return;
+    editor.setDecorations(decHigh, []);
+    editor.setDecorations(decMed, []);
+    editor.setDecorations(decLow, []);
+}
+
 /**
  * Applies confidence score gutter indicators for applied rule snippets to the diff editor.
  * @param {vscode.TextEditor} editor Target editor in diff view
  * @param {Array} ruleScores Array of RuleConfidenceScore objects from confidence report
+ * @param {Object} sessionContext Optional HITL session context ({ alias, editedTableIdxs, deletedTableIdxs })
  */
-function applyDiffConfidenceGutter(editor, ruleScores) {
-    if (!editor || !ruleScores || !Array.isArray(ruleScores)) return;
+function applyDiffConfidenceGutter(editor, ruleScores, sessionContext = {}) {
+    if (!editor) return;
+    if (!ruleScores || !Array.isArray(ruleScores) || ruleScores.length === 0) {
+        clearDiffConfidenceGutter(editor);
+        return;
+    }
 
     const groupedRules = new Map();
 
@@ -146,13 +197,13 @@ function applyDiffConfidenceGutter(editor, ruleScores) {
         let hoverContent = '';
 
         rules.forEach((ruleScore, idx) => {
-            hoverContent += renderRuleBlock(ruleScore);
+            hoverContent += renderRuleBlock(ruleScore, sessionContext);
             if (idx < rules.length - 1) {
                 hoverContent += `\n---\n\n`;
             }
         });
 
-        const hoverText = new vscode.MarkdownString(hoverContent);
+        const hoverText = new vscode.MarkdownString(hoverContent, true);
         hoverText.isTrusted = true;
         hoverText.supportHtml = true;
 
@@ -173,4 +224,4 @@ function applyDiffConfidenceGutter(editor, ruleScores) {
     editor.setDecorations(decLow, lowRanges);
 }
 
-module.exports = { applyDiffConfidenceGutter };
+module.exports = { applyDiffConfidenceGutter, clearDiffConfidenceGutter };
